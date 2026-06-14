@@ -388,6 +388,16 @@ config SENSORS_APPLESMC
 	  Say Y here if you have an applicable laptop and want to experience
 	  the awesome power of applesmc.
 
+config SENSORS_APPLESMC_T2
+	tristate "Apple SMC for T2 Macbooks"
+	depends on INPUT && X86
+	select NEW_LEDS
+	select LEDS_CLASS
+	help
+	  Duplicate of the applesmc driver patched of T2 Macbooks. A separate
+	  driver is provided instead of patching the available one because of
+	  incompatibilies with non-T2 Macbooks.
+
 config SENSORS_ARM_SCMI
 	tristate "ARM SCMI Sensors"
 	depends on ARM_SCMI_PROTOCOL
@@ -1493,8 +1503,7 @@ config SENSORS_LM73
 
 config SENSORS_LM75
 	tristate "National Semiconductor LM75 and compatibles"
-	depends on I2C
-	depends on I3C || !I3C
+	depends on I3C_OR_I2C
 	select REGMAP_I2C
 	select REGMAP_I3C if I3C
 	help
@@ -1926,16 +1935,6 @@ config SENSORS_RASPBERRYPI_HWMON
 
 	  This driver can also be built as a module. If so, the module
 	  will be called raspberrypi-hwmon.
-
-config SENSORS_SA67MCU
-	tristate "Kontron sa67mcu hardware monitoring driver"
-	depends on MFD_SL28CPLD || COMPILE_TEST
-	help
-	  If you say yes here you get support for the voltage and temperature
-	  monitor of the sa67 board management controller.
-
-	  This driver can also be built as a module.  If so, the module
-	  will be called sa67mcu-hwmon.
 
 config SENSORS_SL28CPLD
 	tristate "Kontron sl28cpld hardware monitoring driver"
@@ -2392,8 +2391,7 @@ config SENSORS_TMP103
 
 config SENSORS_TMP108
 	tristate "Texas Instruments TMP108"
-	depends on I2C
-	depends on I3C || !I3C
+	depends on I3C_OR_I2C
 	select REGMAP_I2C
 	select REGMAP_I3C if I3C
 	help
