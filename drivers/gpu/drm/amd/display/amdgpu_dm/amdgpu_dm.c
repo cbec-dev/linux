@@ -3244,6 +3244,23 @@ static int dm_suspend(struct amdgpu_ip_block *ip_block)
 
 	hpd_rx_irq_work_suspend(dm);
 
+	/* On a full machine shutdown (not suspend/resume), notify any connected
+	 * HDMI FRL sinks to stop expecting an FRL signal. This allows the sink
+	 * to fall back to TMDS immediately rather than waiting for a timeout.
+	 * Skip during suspend/resume — we will retrain FRL on resume anyway.
+	 */
+	if (adev->mp1_state == PP_MP1_STATE_UNLOAD) {
+		int i;
+
+		for (i = 0; i < dm->dc->link_count; i++) {
+			struct dc_link *link = dm->dc->links[i];
+
+			if (dc_is_hdmi_frl_signal(link->connector_signal) &&
+			    link->local_sink)
+				dm->dc->link_srv->hdmi_frl_disable(link);
+		}
+	}
+
 	dc_set_power_state(dm->dc, DC_ACPI_CM_POWER_STATE_D3);
 
 	if (dm->dc->caps.ips_support && adev->in_s0ix)
@@ -3293,6 +3310,12 @@ static void emulated_link_detect(struct dc_link *link)
 	case SIGNAL_TYPE_HDMI_TYPE_A: {
 		sink_caps.transaction_type = DDC_TRANSACTION_TYPE_I2C;
 		sink_caps.signal = SIGNAL_TYPE_HDMI_TYPE_A;
+		break;
+	}
+
+	case SIGNAL_TYPE_HDMI_FRL: {
+		sink_caps.transaction_type = DDC_TRANSACTION_TYPE_I2C;
+		sink_caps.signal = SIGNAL_TYPE_HDMI_FRL;
 		break;
 	}
 
@@ -6801,12 +6824,19 @@ static void fill_stream_properties_from_drm_display_mode(
 
 	stream->out_transfer_func.type = TF_TYPE_PREDEFINED;
 	stream->out_transfer_func.tf = TRANSFER_FUNCTION_SRGB;
+
+	/* If pixel clock exceeds max HDMI TMDS clock, and FRL is not possible, try
+	 * to fall back to 4:2:0 encoding for TMDS
+	 */
 	if (stream->signal == SIGNAL_TYPE_HDMI_TYPE_A) {
 		if (!adjust_colour_depth_from_display_info(timing_out, info) &&
 		    drm_mode_is_420_also(info, mode_in) &&
 		    timing_out->pixel_encoding != PIXEL_ENCODING_YCBCR420) {
-			timing_out->pixel_encoding = PIXEL_ENCODING_YCBCR420;
-			adjust_colour_depth_from_display_info(timing_out, info);
+			if (!stream->link->link_enc->features.flags.bits.IS_HDMI_FRL_CAPABLE ||
+				stream->sink->edid_caps.frl_caps.max_rate == 0) {
+				timing_out->pixel_encoding = PIXEL_ENCODING_YCBCR420;
+				adjust_colour_depth_from_display_info(timing_out, info);
+			}
 		}
 	}
 
@@ -7421,7 +7451,7 @@ create_stream_for_sink(struct drm_connector *connector,
 
 	update_stream_signal(stream, sink);
 
-	if (stream->signal == SIGNAL_TYPE_HDMI_TYPE_A)
+	if (dc_is_hdmi_signal(stream->signal))
 		mod_build_hf_vsif_infopacket(stream, &stream->hfvsif_infopacket);
 
 	if (stream->signal == SIGNAL_TYPE_DISPLAY_PORT ||
@@ -8595,6 +8625,7 @@ static int to_drm_connector_type(enum signal_type st, uint32_t connector_id)
 {
 	switch (st) {
 	case SIGNAL_TYPE_HDMI_TYPE_A:
+	case SIGNAL_TYPE_HDMI_FRL:
 		return DRM_MODE_CONNECTOR_HDMIA;
 	case SIGNAL_TYPE_EDP:
 		return DRM_MODE_CONNECTOR_eDP;
@@ -13516,7 +13547,7 @@ void amdgpu_dm_update_freesync_caps(struct drm_connector *connector,
 		}
 
 	/* HDMI */
-	} else if (sink->sink_signal == SIGNAL_TYPE_HDMI_TYPE_A) {
+	} else if (dc_is_hdmi_signal(sink->sink_signal)) {
 		/* Prefer HDMI VRR */
 		if (hdmi_vrr.supported) {
 			amdgpu_dm_connector->as_type = ADAPTIVE_SYNC_TYPE_HDMI;
