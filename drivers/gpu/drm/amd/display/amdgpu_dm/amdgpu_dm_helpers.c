@@ -1078,7 +1078,32 @@ dm_helpers_read_vbios_hardcoded_edid(struct dc_link *link, struct amdgpu_dm_conn
 
 void populate_hdmi_info_from_connector(struct drm_hdmi_info *hdmi, struct dc_edid_caps *edid_caps)
 {
+	struct dc_hdmi_dsc_caps *dsc = &edid_caps->dsc_caps;
+
 	edid_caps->scdc_present = hdmi->scdc.supported;
+
+	/* FRL */
+	if (hdmi->frl_cap.max_rate == 0)
+		return;
+
+	edid_caps->frl_caps.max_rate = hdmi->frl_cap.max_rate;
+	edid_caps->frl_caps.max_lanes = hdmi->frl_cap.max_lanes;
+	edid_caps->frl_caps.max_rate_per_lane = hdmi->frl_cap.max_rate_per_lane;
+
+	/* DSC */
+	if (hdmi->dsc_cap.v_1p2 != true)
+		return;
+
+	dsc->v1p2 = hdmi->dsc_cap.v_1p2;
+	dsc->all_bpp = hdmi->dsc_cap.all_bpp;
+	dsc->native_420 = hdmi->dsc_cap.native_420;
+	dsc->max_bpc = hdmi->dsc_cap.bpc_supported;
+	dsc->max_slices = hdmi->dsc_cap.max_slices;
+	dsc->total_chunk_kbytes = hdmi->dsc_cap.total_chunk_kbytes;
+
+	dsc->frl.max_rate = hdmi->dsc_cap.frl_cap.max_rate;
+	dsc->frl.max_lanes = hdmi->dsc_cap.frl_cap.max_lanes;
+	dsc->frl.max_rate_per_lane = hdmi->dsc_cap.frl_cap.max_rate_per_lane;
 }
 
 enum dc_edid_status dm_helpers_read_local_edid(
@@ -1480,22 +1505,7 @@ void dm_helpers_dp_mst_update_branch_bandwidth(
 	// TODO
 }
 
-static bool dm_helpers_is_vrr_pcon_allowlist(const uint32_t branch_dev_id)
-{
-	switch (branch_dev_id) {
-	case DP_BRANCH_DEVICE_ID_0060AD:
-	case DP_BRANCH_DEVICE_ID_00E04C:
-	case DP_BRANCH_DEVICE_ID_90CC24:
-	case DP_BRANCH_DEVICE_ID_001CF8:
-	case DP_BRANCH_DEVICE_ID_001FF2:
-	case DP_BRANCH_DEVICE_ID_2B02F0:
-		return true;
-	}
-
-	return false;
-}
-
-bool dm_helpers_is_vrr_pcon_compatible(const struct dc_link *link, const struct drm_device *dev)
+bool dm_helpers_is_vrr_pcon_allowed(const struct dc_link *link, const struct drm_device *dev)
 {
 	if (link->dpcd_caps.dongle_type != DISPLAY_DONGLE_DP_HDMI_CONVERTER)
 		return false;
@@ -1506,8 +1516,13 @@ bool dm_helpers_is_vrr_pcon_compatible(const struct dc_link *link, const struct 
 	if (!link->dpcd_caps.adaptive_sync_caps.dp_adap_sync_caps.bits.ADAPTIVE_SYNC_SDP_SUPPORT)
 		return false;
 
-	if (dm_helpers_is_vrr_pcon_allowlist(link->dpcd_caps.branch_dev_id))
+	switch (link->dpcd_caps.branch_dev_id) {
+	case DP_BRANCH_DEVICE_ID_0060AD:
+	case DP_BRANCH_DEVICE_ID_00E04C:
+	case DP_BRANCH_DEVICE_ID_90CC24:
+	case DP_BRANCH_DEVICE_ID_2B02F0:
 		return true;
+	}
 
 	if (link->dc->debug.override_pcon_vrr_id_check) {
 		drm_info(dev, "Overriding VRR PCON check for ID: 0x%06x\n",

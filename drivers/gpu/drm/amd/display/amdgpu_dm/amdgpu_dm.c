@@ -3334,6 +3334,23 @@ static int dm_suspend(struct amdgpu_ip_block *ip_block)
 
 	hpd_rx_irq_work_suspend(dm);
 
+	/* On a full machine shutdown (not suspend/resume), notify any connected
+	 * HDMI FRL sinks to stop expecting an FRL signal. This allows the sink
+	 * to fall back to TMDS immediately rather than waiting for a timeout.
+	 * Skip during suspend/resume — we will retrain FRL on resume anyway.
+	 */
+	if (adev->mp1_state == PP_MP1_STATE_UNLOAD) {
+		int i;
+
+		for (i = 0; i < dm->dc->link_count; i++) {
+			struct dc_link *link = dm->dc->links[i];
+
+			if (dc_is_hdmi_frl_signal(link->connector_signal) &&
+			    link->local_sink)
+				dm->dc->link_srv->hdmi_frl_disable(link);
+		}
+	}
+
 	dc_set_power_state(dm->dc, DC_ACPI_CM_POWER_STATE_D3);
 
 	if (dm->dc->caps.ips_support && adev->in_s0ix)
@@ -3383,6 +3400,12 @@ static void emulated_link_detect(struct dc_link *link)
 	case SIGNAL_TYPE_HDMI_TYPE_A: {
 		sink_caps.transaction_type = DDC_TRANSACTION_TYPE_I2C;
 		sink_caps.signal = SIGNAL_TYPE_HDMI_TYPE_A;
+		break;
+	}
+
+	case SIGNAL_TYPE_HDMI_FRL: {
+		sink_caps.transaction_type = DDC_TRANSACTION_TYPE_I2C;
+		sink_caps.signal = SIGNAL_TYPE_HDMI_FRL;
 		break;
 	}
 
@@ -6872,12 +6895,19 @@ static void fill_stream_properties_from_drm_display_mode(
 
 	stream->out_transfer_func.type = TF_TYPE_PREDEFINED;
 	stream->out_transfer_func.tf = TRANSFER_FUNCTION_SRGB;
+
+	/* If pixel clock exceeds max HDMI TMDS clock, and FRL is not possible, try
+	 * to fall back to 4:2:0 encoding for TMDS
+	 */
 	if (stream->signal == SIGNAL_TYPE_HDMI_TYPE_A) {
 		if (!adjust_colour_depth_from_display_info(timing_out, info) &&
 		    drm_mode_is_420_also(info, mode_in) &&
 		    timing_out->pixel_encoding != PIXEL_ENCODING_YCBCR420) {
-			timing_out->pixel_encoding = PIXEL_ENCODING_YCBCR420;
-			adjust_colour_depth_from_display_info(timing_out, info);
+			if (!stream->link->link_enc->features.flags.bits.IS_HDMI_FRL_CAPABLE ||
+				stream->sink->edid_caps.frl_caps.max_rate == 0) {
+				timing_out->pixel_encoding = PIXEL_ENCODING_YCBCR420;
+				adjust_colour_depth_from_display_info(timing_out, info);
+			}
 		}
 	}
 
@@ -7492,7 +7522,7 @@ create_stream_for_sink(struct drm_connector *connector,
 
 	update_stream_signal(stream, sink);
 
-	if (stream->signal == SIGNAL_TYPE_HDMI_TYPE_A)
+	if (dc_is_hdmi_signal(stream->signal))
 		mod_build_hf_vsif_infopacket(stream, &stream->hfvsif_infopacket);
 
 	if (stream->signal == SIGNAL_TYPE_DISPLAY_PORT ||
@@ -7952,6 +7982,8 @@ amdgpu_dm_connector_atomic_duplicate_state(struct drm_connector *connector)
 	__drm_atomic_helper_connector_duplicate_state(connector, &new_state->base);
 
 	new_state->freesync_capable = state->freesync_capable;
+	new_state->freesync_on_desktop_capable =
+		state->freesync_on_desktop_capable;
 	new_state->abm_level = state->abm_level;
 	new_state->scaling = state->scaling;
 	new_state->underscan_enable = state->underscan_enable;
@@ -8664,6 +8696,7 @@ static int to_drm_connector_type(enum signal_type st, uint32_t connector_id)
 {
 	switch (st) {
 	case SIGNAL_TYPE_HDMI_TYPE_A:
+	case SIGNAL_TYPE_HDMI_FRL:
 		return DRM_MODE_CONNECTOR_HDMIA;
 	case SIGNAL_TYPE_EDP:
 		return DRM_MODE_CONNECTOR_eDP;
@@ -9165,8 +9198,10 @@ void amdgpu_dm_connector_init_helper(struct amdgpu_display_manager *dm,
 	    connector_type == DRM_MODE_CONNECTOR_eDP) {
 		drm_connector_attach_hdr_output_metadata_property(&aconnector->base);
 
-		if (!aconnector->mst_root)
+		if (!aconnector->mst_root) {
 			drm_connector_attach_vrr_capable_property(&aconnector->base);
+			drm_connector_attach_passive_vrr_capable_property(&aconnector->base);
+		}
 
 		if (adev->dm.hdcp_workqueue)
 			drm_connector_attach_content_protection_property(&aconnector->base, true);
@@ -11487,6 +11522,12 @@ static void get_freesync_config_for_crtc(
 		config.vsif_supported = true;
 		config.btr = true;
 
+		if (new_con_state->freesync_on_desktop_capable)
+			new_crtc_state->stream->freesync_on_desktop =
+				!new_crtc_state->base.passive_vrr_disabled;
+		else
+			new_crtc_state->stream->freesync_on_desktop = false;
+
 		if (fs_vid_mode) {
 			config.state = VRR_STATE_ACTIVE_FIXED;
 			config.fixed_refresh_in_uhz = new_crtc_state->freesync_config.fixed_refresh_in_uhz;
@@ -11498,6 +11539,7 @@ static void get_freesync_config_for_crtc(
 		}
 	} else {
 		config.state = VRR_STATE_UNSUPPORTED;
+		new_crtc_state->stream->freesync_on_desktop = false;
 	}
 out:
 	new_crtc_state->freesync_config = config;
@@ -13356,8 +13398,8 @@ static void parse_edid_displayid_vrr(struct amdgpu_dm_connector *aconn,
 	}
 }
 
-static int get_amd_vsdb(struct amdgpu_dm_connector *aconnector,
-			struct amdgpu_hdmi_vsdb_info *vsdb_info)
+static int parse_amd_vsdb_did(struct amdgpu_dm_connector *aconnector,
+			      const struct edid *edid, struct amdgpu_hdmi_vsdb_info *vsdb_info)
 {
 	struct drm_connector *connector = &aconnector->base;
 
@@ -13401,27 +13443,25 @@ static bool parse_amd_vsdb_cea(struct amdgpu_dm_connector *aconnector,
 	return false;
 }
 
-static bool is_aconn_range_invalid(const struct amdgpu_dm_connector *aconn)
+static bool is_monitor_range_invalid(const struct drm_connector *conn)
 {
-	return aconn->min_vfreq == 0 || aconn->max_vfreq == 0;
+	return conn->display_info.monitor_range.min_vfreq == 0 ||
+	       conn->display_info.monitor_range.max_vfreq == 0;
 }
 
 /*
  * Returns true if (max_vfreq - min_vfreq) > 10
  */
-static bool is_freesync_capable(const struct amdgpu_dm_connector *aconn)
+static bool is_freesync_capable(const struct drm_monitor_range_info *range)
 {
-	if (is_aconn_range_invalid(aconn))
-		return false;
-
-	return (aconn->max_vfreq - aconn->min_vfreq) > 10;
+	return (range->max_vfreq - range->min_vfreq) > 10;
 }
 
-static void aconn_range_from_vsdb(struct amdgpu_dm_connector *aconn,
-				  const struct amdgpu_hdmi_vsdb_info *vsdb)
+static void monitor_range_from_vsdb(struct drm_display_info *display,
+				    const struct amdgpu_hdmi_vsdb_info *vsdb)
 {
-	aconn->min_vfreq = vsdb->min_refresh_rate_hz;
-	aconn->max_vfreq = vsdb->max_refresh_rate_hz;
+	display->monitor_range.min_vfreq = vsdb->min_refresh_rate_hz;
+	display->monitor_range.max_vfreq = vsdb->max_refresh_rate_hz;
 }
 
 /**
@@ -13431,11 +13471,10 @@ static void aconn_range_from_vsdb(struct amdgpu_dm_connector *aconn,
  * @conn: drm_connector with HDMI VRR info
  * @vsdb: AMD vsdb from CAE
  */
-static void aconn_range_from_hdmi(struct amdgpu_dm_connector *aconn,
-				  const struct drm_hdmi_vrr_cap *hdmi,
-				  const struct amdgpu_hdmi_vsdb_info *vsdb)
+static void monitor_range_from_hdmi(struct drm_display_info *display,
+				    const struct amdgpu_hdmi_vsdb_info *vsdb)
 {
-	u16 vrr_max = hdmi->vrr_max;
+	u16 vrr_max = display->hdmi.vrr_cap.vrr_max;
 
 	/* Try getting upper vrr bound from AMD vsdb */
 	if (vrr_max == 0)
@@ -13445,50 +13484,51 @@ static void aconn_range_from_hdmi(struct amdgpu_dm_connector *aconn,
 	if (vrr_max == 0)
 		vrr_max = VTEM_BRR_MAX;
 
-	aconn->min_vfreq = hdmi->vrr_min;
-	aconn->max_vfreq = vrr_max;
+	display->monitor_range.min_vfreq = display->hdmi.vrr_cap.vrr_min;
+	display->monitor_range.max_vfreq = vrr_max;
 }
 
 /*
  * Returns true if connector is capable of freesync
  * Optionally, can fetch the range from AMD vsdb
  */
-static void copy_range_to_amdgpu_connector(struct amdgpu_dm_connector *aconn,
-					   const struct drm_connector *conn)
+static bool copy_range_to_amdgpu_connector(struct drm_connector *conn)
 {
-	aconn->min_vfreq = conn->display_info.monitor_range.min_vfreq;
-	aconn->max_vfreq = conn->display_info.monitor_range.max_vfreq;
+	struct amdgpu_dm_connector *aconn = to_amdgpu_dm_connector(conn);
+	struct drm_monitor_range_info *range = &conn->display_info.monitor_range;
+
+	aconn->min_vfreq = range->min_vfreq;
+	aconn->max_vfreq = range->max_vfreq;
+
+	return is_freesync_capable(range);
 }
 
-/*
- * Sometimes, Monitor Ranges contain limited VRR range and only AMD vsdb has
- * the full, advertised VRR range.
- *
- * Only extend lower limit if current one doesn't support Low
- * Framerate Compensation.
- *
- * During widespread testing, we found that some manufacturers probably
- * had issues with their monitors' lower VRR boundaries and adjusted
- * them up (Gigabyte X34GS with official range: 48-180, AMD vsdb: 48-
- * 180 yet Monitor Ranges: 55-180). After setting the lower boundary
- * from AMD vsdb, such monitors start having blanking issues.
- */
-static void extend_range_from_vsdb(struct amdgpu_dm_connector *aconn,
+static void extend_range_from_vsdb(struct drm_display_info *display,
 				   const struct amdgpu_hdmi_vsdb_info *vsdb)
 {
+	u16 vrr_min = display->monitor_range.min_vfreq;
+	u16 vrr_max = display->monitor_range.max_vfreq;
+
 	/* Always extend upper limit */
-	if (vsdb->max_refresh_rate_hz > aconn->max_vfreq)
-		aconn->max_vfreq = vsdb->max_refresh_rate_hz;
+	if (vsdb->max_refresh_rate_hz > vrr_max)
+		vrr_max = vsdb->max_refresh_rate_hz;
 
-	/* Current min_vfreq supports LFC */
-	if ((aconn->min_vfreq * 2) < aconn->max_vfreq)
-		return;
+	/*
+	 * Only extend lower limit if current one disables LFC.
 
-	if (vsdb->min_refresh_rate_hz == 0)
-		return;
+	 * During widespread testing, we found that some manufacturers probably
+	 * had issues with their monitors' lower VRR boundaries and adjusted
+	 * them up (Gigabyte X34GS with official range 48 - 180, AMD vsdb 48 -
+	 * 180 yet Monitor Ranges 55 - 180). After setting the lower boundary
+	 * from AMD vsdb, such monitors start having blanking issues.
+	 *
+	 * Work around that by not touching VRR min if it still supports LFC.
+	 */
+	if (vsdb->min_refresh_rate_hz < vrr_min && (vrr_min * 2 >= vrr_max))
+		vrr_min = vsdb->min_refresh_rate_hz;
 
-	if (vsdb->min_refresh_rate_hz < aconn->min_vfreq)
-		aconn->min_vfreq = vsdb->min_refresh_rate_hz;
+	display->monitor_range.min_vfreq = vrr_min;
+	display->monitor_range.max_vfreq = vrr_max;
 }
 
 /**
@@ -13519,6 +13559,7 @@ void amdgpu_dm_update_freesync_caps(struct drm_connector *connector,
 	struct drm_hdmi_vrr_cap hdmi_vrr = {0};
 	struct dpcd_caps dpcd_caps = {0};
 	const struct edid *edid;
+	bool freesync_on_desktop = false;
 	bool freesync_capable = false;
 	bool pcon_allowed = false;
 	bool is_pcon = false;
@@ -13552,81 +13593,74 @@ void amdgpu_dm_update_freesync_caps(struct drm_connector *connector,
 	/* Gather all data */
 	edid = drm_edid_raw(drm_edid); // FIXME: Get rid of drm_edid_raw()
 	parse_amd_vsdb_cea(amdgpu_dm_connector, edid, &vsdb_info);
-	amdgpu_dm_connector->vsdb_info = vsdb_info;
 	hdmi_vrr = connector->display_info.hdmi.vrr_cap;
 
 	if (amdgpu_dm_connector->dc_link) {
 		dpcd_caps = amdgpu_dm_connector->dc_link->dpcd_caps;
 		is_pcon = dpcd_caps.dongle_type == DISPLAY_DONGLE_DP_HDMI_CONVERTER;
-		pcon_allowed = dm_helpers_is_vrr_pcon_compatible(
+		pcon_allowed = dm_helpers_is_vrr_pcon_allowed(
 			amdgpu_dm_connector->dc_link, connector->dev);
 	}
-
-	/* Copy current range and do not touch display_info afterwards */
-	copy_range_to_amdgpu_connector(amdgpu_dm_connector, connector);
 
 	/* DP & eDP excluding PCONs */
 	if ((sink->sink_signal == SIGNAL_TYPE_EDP ||
 	     sink->sink_signal == SIGNAL_TYPE_DISPLAY_PORT) && !is_pcon) {
 		/* Some eDP panels only have the refresh rate range info in DisplayID */
-		if (is_aconn_range_invalid(amdgpu_dm_connector))
-			parse_edid_displayid_vrr(amdgpu_dm_connector, edid);
+		if (is_monitor_range_invalid(connector))
+			parse_edid_displayid_vrr(connector, edid);
 		/*
 		 * Many monitors expose AMD vsdb in CAE even for DP and their
 		 * monitor ranges do not contain Range Limits Only flag
 		 */
-		if (is_aconn_range_invalid(amdgpu_dm_connector))
-			aconn_range_from_vsdb(amdgpu_dm_connector, &vsdb_info);
+		if (is_monitor_range_invalid(connector))
+			monitor_range_from_vsdb(&connector->display_info, &vsdb_info);
 
 		/* Try extending range if found in AMD vsdb */
-		if (vsdb_info.freesync_supported)
-			extend_range_from_vsdb(amdgpu_dm_connector, &vsdb_info);
+		extend_range_from_vsdb(&connector->display_info, &vsdb_info);
 
 		if (dpcd_caps.allow_invalid_MSA_timing_param)
-			freesync_capable = is_freesync_capable(amdgpu_dm_connector);
+			freesync_capable = copy_range_to_amdgpu_connector(connector);
 
 		/* eDP */
-		get_amd_vsdb(amdgpu_dm_connector, &vsdb_info);
+		parse_amd_vsdb_did(amdgpu_dm_connector, edid, &vsdb_did);
 		if (vsdb_did.replay_mode) {
 			amdgpu_dm_connector->vsdb_info.replay_mode = vsdb_did.replay_mode;
 			amdgpu_dm_connector->vsdb_info.amd_vsdb_version = vsdb_did.amd_vsdb_version;
 			amdgpu_dm_connector->as_type = ADAPTIVE_SYNC_TYPE_EDP;
 		}
 
-	/* HDMI and DP -> HDMI PCONs */
-	} else if (sink->sink_signal == SIGNAL_TYPE_HDMI_TYPE_A || pcon_allowed) {
+	/* HDMI */
+	} else if (dc_is_hdmi_signal(sink->sink_signal)) {
 		/* Prefer HDMI VRR */
 		if (hdmi_vrr.supported) {
 			amdgpu_dm_connector->as_type = ADAPTIVE_SYNC_TYPE_HDMI;
-			aconn_range_from_hdmi(amdgpu_dm_connector, &hdmi_vrr, &vsdb_info);
-		} else if (vsdb_info.freesync_supported) {
+			monitor_range_from_hdmi(&connector->display_info, &vsdb_info);
+		} else if (vsdb_info.freesync_supported)
+			monitor_range_from_vsdb(&connector->display_info, &vsdb_info);
+
+		freesync_capable = copy_range_to_amdgpu_connector(connector);
+		freesync_on_desktop = freesync_capable;
+
+	/* DP -> HDMI PCON */
+	} else if (pcon_allowed) {
+		/* Prefer HDMI VRR */
+		if (hdmi_vrr.supported)
+			monitor_range_from_hdmi(&connector->display_info, &vsdb_info);
+		else if (vsdb_info.freesync_supported) {
 			amdgpu_dm_connector->vsdb_info = vsdb_info;
-			aconn_range_from_vsdb(amdgpu_dm_connector, &vsdb_info);
+			monitor_range_from_vsdb(&connector->display_info, &vsdb_info);
 		}
 
-		if (pcon_allowed) {
-			amdgpu_dm_connector->pack_sdp_v1_3 = true;
-			amdgpu_dm_connector->as_type = ADAPTIVE_SYNC_TYPE_PCON_ALLOWED;
-		}
-
-		sink->edid_caps.freesync_vcp_code = vsdb_info.freesync_mccs_vcp_code;
-		freesync_capable = is_freesync_capable(amdgpu_dm_connector);
-	}
-
-	/* Handle MCCS */
-	if (do_mccs) {
-		dm_helpers_read_mccs_caps(adev->dm.dc->ctx, amdgpu_dm_connector->dc_link, sink);
-
-		if (sink->edid_caps.freesync_vcp_code && !sink->mccs_caps.freesync_supported)
-			freesync_capable = false;
-
-		if (sink->mccs_caps.freesync_supported && freesync_capable)
-			dm_helpers_mccs_vcp_set(adev->dm.dc->ctx, amdgpu_dm_connector->dc_link, sink);
+		amdgpu_dm_connector->pack_sdp_v1_3 = true;
+		amdgpu_dm_connector->as_type = ADAPTIVE_SYNC_TYPE_PCON_ALLOWED;
+		freesync_capable = copy_range_to_amdgpu_connector(connector);
 	}
 
 update:
-	if (dm_con_state)
+	if (dm_con_state) {
 		dm_con_state->freesync_capable = freesync_capable;
+		dm_con_state->freesync_on_desktop_capable = freesync_on_desktop;
+	}
 
 	if (freesync_capable) {
 		connector->display_info.monitor_range.min_vfreq = amdgpu_dm_connector->min_vfreq;
@@ -13641,6 +13675,10 @@ update:
 
 	if (connector->vrr_capable_property)
 		drm_connector_set_vrr_capable_property(connector, freesync_capable);
+
+	if (connector->passive_vrr_capable_property)
+		drm_connector_set_passive_vrr_capable_property(connector, freesync_on_desktop);
+
 
 	amdgpu_dm_connector->hdmi_allm_capable = connector->display_info.hdmi.allm;
 	if (connector->allm_capable_property)
